@@ -174,18 +174,27 @@ def apply_update(url, sha):
         raise RuntimeError("다운로드한 파일의 SHA256이 릴리스와 다릅니다.")
     with open(new, "wb") as f:
         f.write(blob)
-    pid = os.getpid()
     bat = os.path.join(tempfile.gettempdir(), "kodex_macro_update.bat")
-    with open(bat, "w", encoding="mbcs") as f:
+    # 앱(및 onefile 부트로더)이 완전히 끝나 exe 잠금이 풀릴 때까지 1초 간격으로 교체 재시도
+    with open(bat, "w", encoding="mbcs", newline="\r\n") as f:
         f.write(
-            "@echo off\r\n"
-            ":wait\r\n"
-            f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
-            f'move /y "{new}" "{exe}" >nul\r\n'
-            f'start "" "{exe}"\r\n'
-            'del "%~f0"\r\n'
+            "@echo off\n"
+            "set n=0\n"
+            ":retry\n"
+            "ping -n 2 127.0.0.1 >nul\n"
+            f'move /y "{new}" "{exe}" >nul 2>&1 && goto ok\n'
+            "set /a n+=1\n"
+            "if %n% lss 30 goto retry\n"
+            'del "%~f0" & exit /b 1\n'
+            ":ok\n"
+            f'start "" "{exe}"\n'
+            'del "%~f0"\n'
         )
-    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000)  # CREATE_NO_WINDOW
+    no_window, breakaway = 0x08000000, 0x01000000
+    try:  # 앱 프로세스 트리와 분리해서 앱 종료 후에도 살아있게
+        subprocess.Popen(["cmd", "/c", bat], creationflags=no_window | breakaway, close_fds=True)
+    except OSError:
+        subprocess.Popen(["cmd", "/c", bat], creationflags=no_window, close_fds=True)
 
 
 # ---------------------------------------------------------------- UI
