@@ -77,6 +77,54 @@ def pause_down():
     return bool(user32.GetAsyncKeyState(VK_PAUSE) & 0x8000)
 
 
+# ---------------------------------------------------------------- 게임 창 감지
+GAME_EXES = {"heroes_x64.exe", "heroes.exe"}
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.c_void_p]
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetParent.restype = wt.HWND
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, wt.LONG]
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+
+def foreground_game_window():
+    """앞에 떠 있는 창이 마영전 클라이언트면 hwnd, 아니면 None"""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return None
+        name = os.path.basename(buf.value).lower()
+    finally:
+        kernel32.CloseHandle(h)
+    return hwnd if name in GAME_EXES else None
+
+
+def window_rect(hwnd):
+    r = RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
 class Macro:
     def __init__(self, on_change):
         self.running = False
@@ -85,7 +133,13 @@ class Macro:
         self.key_hold = 0.01
         self.key_gap = 0.01
         self.cycle_gap = 0.02
+        self.game_only = True   # 마영전 창이 앞에 있을 때만 입력
+        self.game_hwnd = None   # 현재 앞에 있는 마영전 창 (없으면 None)
         self._was_down = False
+
+    def can_send(self):
+        self.game_hwnd = foreground_game_window()
+        return self.game_hwnd is not None or not self.game_only
 
     def toggle(self):
         self.running = not self.running
@@ -101,14 +155,16 @@ class Macro:
         user32.GetAsyncKeyState(VK_PAUSE)
         while self.alive:
             self._check_hotkey()
-            if self.running:
+            if self.running and not self.can_send():
+                time.sleep(0.05)  # 게임 창이 아니면 대기
+            elif self.running:
                 for sc in SEQUENCE:
                     send_scan(sc)
                     time.sleep(self.key_hold)
                     send_scan(sc, up=True)
                     time.sleep(self.key_gap)
                     self._check_hotkey()
-                    if not self.running:
+                    if not self.running or not self.can_send():
                         break
                 time.sleep(self.cycle_gap)
             else:
@@ -203,6 +259,49 @@ FG = "#efe6d6"
 ACCENT = "#c9a45c"
 ON = "#5cc98a"
 OFF = "#8a7f70"
+WAIT = "#d9a441"
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
+WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x00000080, 0x08000000
+
+
+class Overlay:
+    """게임 화면 위에 작게 뜨는 '매크로 동작 중' 표시 (클릭 통과, 포커스 안 뺏음)"""
+
+    def __init__(self, root):
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.85)
+        self.win.configure(bg="#0e0b08")
+        self.lbl = tk.Label(self.win, text="● 매크로 동작 중", bg="#0e0b08", fg=ON,
+                            font=("Malgun Gothic", 10, "bold"), padx=10, pady=3)
+        self.lbl.pack()
+        self.win.withdraw()
+        self.win.update_idletasks()
+        hwnd = user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                              ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        self.shown = False
+
+    def show(self, game_hwnd):
+        if game_hwnd:  # 게임 창 위쪽 가운데
+            l, t, r, _ = window_rect(game_hwnd)
+        else:
+            l, t, r = 0, 0, self.win.winfo_screenwidth()
+        w = self.win.winfo_reqwidth()
+        self.win.geometry(f"+{(l + r - w) // 2}+{t + 40}")
+        if not self.shown:
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.shown = True
+
+    def hide(self):
+        if self.shown:
+            self.win.withdraw()
+            self.shown = False
 
 
 class App:
@@ -217,8 +316,9 @@ class App:
         style.configure("Horizontal.TScale", background=ACCENT, troughcolor="#2c241a",
                         bordercolor=BG, lightcolor=ACCENT, darkcolor=ACCENT)
 
-        self.macro = Macro(lambda r: root.after(0, self._render_state, r))
+        self.macro = Macro(lambda r: None)  # 화면 갱신은 _tick 에서 주기적으로
         self.photos = []
+        self.overlay = Overlay(root)
 
         # 헤더
         head = tk.Frame(root, bg=BG)
@@ -264,6 +364,15 @@ class App:
         tk.Label(root, text="Pause 키: 시작/정지   |   입력 순서: Shift → 1 → F1 반복",
                  bg=BG, fg=OFF, font=("Malgun Gothic", 9)).pack(anchor="w", padx=16)
 
+        opt = tk.Frame(root, bg=BG)
+        opt.pack(fill="x", padx=12, pady=(4, 0))
+        self.game_only = tk.BooleanVar(value=True)
+        self.show_overlay = tk.BooleanVar(value=True)
+        for text, var in (("마영전 창에서만 입력", self.game_only), ("동작 중 오버레이 표시", self.show_overlay)):
+            tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor="#2c241a",
+                           activebackground=BG, activeforeground=FG, cursor="hand2",
+                           font=("Malgun Gothic", 9)).pack(side="left", padx=(0, 10))
+
         # 속도 설정
         sp = tk.Frame(root, bg=BG)
         sp.pack(fill="x", padx=16, pady=(8, 14))
@@ -278,6 +387,7 @@ class App:
         threading.Thread(target=self.macro.loop, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_art()
+        self._tick()
         if getattr(sys, "frozen", False):  # exe로 실행할 때만 자동 업데이트
             self.root.after(1500, self.check_update)
 
@@ -329,10 +439,31 @@ class App:
 
         ttk.Scale(f, from_=1, to=200, variable=var, command=on, length=180).pack()
 
+    def _tick(self):
+        """150ms 마다 상태 표시·오버레이 갱신"""
+        m = self.macro
+        m.game_only = self.game_only.get()
+        game = foreground_game_window()
+        sending = m.running and (game is not None or not m.game_only)
+
+        if not m.running:
+            color, text = OFF, "정지"
+        elif sending:
+            color, text = ON, "동작 중"
+        else:
+            color, text = WAIT, "대기 (마영전 창이 앞에 없음)"
+        self.dot.configure(fg=color)
+        self.state_lbl.configure(text=text)
+        self.btn.configure(text="정지 (Pause)" if m.running else "시작 (Pause)")
+
+        if sending and self.show_overlay.get():
+            self.overlay.show(game)
+        else:
+            self.overlay.hide()
+        self.root.after(150, self._tick)
+
     def _render_state(self, running):
-        self.dot.configure(fg=ON if running else OFF)
-        self.state_lbl.configure(text="동작 중" if running else "정지")
-        self.btn.configure(text="정지 (Pause)" if running else "시작 (Pause)")
+        pass  # 상태 표시는 _tick 이 담당
 
     def load_art(self):
         for lb in self.slots:
