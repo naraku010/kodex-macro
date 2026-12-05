@@ -1,0 +1,63 @@
+name: Build & Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # PyInstaller 부트로더를 직접 컴파일 → 기본 배포본 부트로더보다 백신 오탐이 적음
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip wheel
+          pip install -r requirements.txt
+          pip install pyinstaller --no-binary pyinstaller
+
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --noconsole --uac-admin
+          --name KodexMacro --version-file version_info.txt
+          --noconfirm kodex_macro.py
+
+      - name: SHA256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist/KodexMacro.exe -Algorithm SHA256).Hash
+          "$h  KodexMacro.exe" | Out-File dist/SHA256.txt -Encoding ascii
+          Get-Content dist/SHA256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KodexMacro
+          path: dist/*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $sha = (Get-Content dist/SHA256.txt).Split(' ')[0]
+          $notes = @"
+          ## 다운로드
+          **KodexMacro.exe** 를 받아 실행하세요. (관리자 권한 확인 창이 뜹니다)
+
+          ## 무결성 확인
+          SHA256: ``$sha``
+
+          - 이 exe는 GitHub Actions가 공개된 소스로 직접 빌드했습니다. 빌드 로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          - VirusTotal에서 해시로 검사: https://www.virustotal.com/gui/file/$sha
+          "@
+          gh release create "${{ github.ref_name }}" dist/KodexMacro.exe dist/SHA256.txt --title "${{ github.ref_name }}" --notes $notes
