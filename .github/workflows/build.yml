@@ -20,12 +20,14 @@ jobs:
 
       # PyInstaller 부트로더를 직접 컴파일 → 기본 배포본 부트로더보다 백신 오탐이 적음
       - name: Install deps
-        env:
-          PYINSTALLER_COMPILE_BOOTLOADER: "1"
         run: |
           python -m pip install --upgrade pip wheel
           pip install -r requirements.txt
-          pip install pyinstaller --no-binary pyinstaller
+          git clone --depth 1 --branch v6.22.3 https://github.com/pyinstaller/pyinstaller.git pyi-src
+          cd pyi-src/bootloader
+          python ./waf distclean all --target-arch=64bit
+          cd ..
+          pip install .
 
       # 태그(v1.2.3)의 버전을 앱과 exe 정보에 기록 → 자동 업데이트 비교에 사용
       - name: Stamp version
