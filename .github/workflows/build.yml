@@ -20,6 +20,8 @@ jobs:
 
       # PyInstaller 부트로더를 직접 컴파일 → 기본 배포본 부트로더보다 백신 오탐이 적음
       - name: Install deps
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
         run: |
           python -m pip install --upgrade pip wheel
           pip install -r requirements.txt
