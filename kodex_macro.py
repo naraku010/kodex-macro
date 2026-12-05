@@ -7,15 +7,21 @@ Kodex Macro
 """
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import io
+import json
+import os
 import random
 import re
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
 import urllib.request
 import webbrowser
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -26,6 +32,8 @@ ART_PATTERN = re.compile(
     r"https://[a-z0-9]+\.supabase\.co/storage/v1/object/public/character-art/[\w/\-]+\.(?:webp|png|jpg|jpeg)"
 )
 THUMB_W, THUMB_H = 200, 280
+GITHUB_REPO = "naraku010/kodex-macro"
+EXE_ASSET = "KodexMacro.exe"
 
 # ---------------------------------------------------------------- 키 입력
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -138,8 +146,50 @@ def cover(img, w, h):
     return img.crop((left, top, left + w, top + h))
 
 
+# ---------------------------------------------------------------- 자동 업데이트
+def parse_ver(v):
+    nums = re.findall(r"\d+", v or "")
+    return tuple(int(x) for x in nums[:3]) if nums else (0,)
+
+
+def check_update():
+    """새 릴리스가 있으면 (버전, exe URL, sha256) 반환, 없으면 None"""
+    data = json.loads(http_get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"))
+    latest = data.get("tag_name", "")
+    if parse_ver(latest) <= parse_ver(APP_VERSION):
+        return None
+    assets = {a["name"]: a["browser_download_url"] for a in data.get("assets", [])}
+    if EXE_ASSET not in assets or "SHA256.txt" not in assets:
+        return None
+    sha = http_get(assets["SHA256.txt"]).decode().split()[0].lower()
+    return latest, assets[EXE_ASSET], sha
+
+
+def apply_update(url, sha):
+    """새 exe 다운로드 → 해시 검증 → 현재 프로세스 종료 후 교체·재실행하는 배치 실행"""
+    exe = sys.executable
+    new = exe + ".new"
+    blob = http_get(url, timeout=120)
+    if hashlib.sha256(blob).hexdigest().lower() != sha:
+        raise RuntimeError("다운로드한 파일의 SHA256이 릴리스와 다릅니다.")
+    with open(new, "wb") as f:
+        f.write(blob)
+    pid = os.getpid()
+    bat = os.path.join(tempfile.gettempdir(), "kodex_macro_update.bat")
+    with open(bat, "w", encoding="mbcs") as f:
+        f.write(
+            "@echo off\r\n"
+            ":wait\r\n"
+            f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
+            f'move /y "{new}" "{exe}" >nul\r\n'
+            f'start "" "{exe}"\r\n'
+            'del "%~f0"\r\n'
+        )
+    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000)  # CREATE_NO_WINDOW
+
+
 # ---------------------------------------------------------------- UI
-BG = "#17130e"
+BG ="#17130e"
 FG = "#efe6d6"
 ACCENT = "#c9a45c"
 ON = "#5cc98a"
@@ -212,9 +262,49 @@ class App:
         self._slider(sp, "키 간격(ms)", "key_gap", 10, 1)
         self._slider(sp, "사이클 휴식(ms)", "cycle_gap", 20, 2)
 
+        self.ver_lbl = tk.Label(root, text=f"v{APP_VERSION}", bg=BG, fg=OFF,
+                                font=("Malgun Gothic", 8))
+        self.ver_lbl.pack(anchor="e", padx=16, pady=(0, 8))
+
         threading.Thread(target=self.macro.loop, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_art()
+        if getattr(sys, "frozen", False):  # exe로 실행할 때만 자동 업데이트
+            self.root.after(1500, self.check_update)
+
+    # ---- 자동 업데이트
+    def check_update(self):
+        def work():
+            try:
+                info = check_update()
+            except Exception:
+                info = None
+            self.root.after(0, self._on_update_info, info)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_info(self, info):
+        if not info:
+            self.ver_lbl.configure(text=f"v{APP_VERSION} · 최신 버전")
+            return
+        ver, url, sha = info
+        self.ver_lbl.configure(text=f"v{APP_VERSION} → {ver} 업데이트 가능", fg=ACCENT)
+        if not messagebox.askyesno(APP_NAME, f"새 버전 {ver} 이 있습니다.\n지금 업데이트할까요?\n(현재 v{APP_VERSION})"):
+            return
+        self.macro.running = False
+        self._render_state(False)
+        self.ver_lbl.configure(text=f"{ver} 다운로드 중…")
+
+        def work():
+            try:
+                apply_update(url, sha)
+                self.root.after(0, self.close)
+            except Exception as e:
+                self.root.after(0, lambda: (
+                    self.ver_lbl.configure(text=f"v{APP_VERSION} · 업데이트 실패", fg=OFF),
+                    messagebox.showerror(APP_NAME, f"업데이트 실패: {e}")))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _slider(self, parent, label, attr, default, col):
         f = tk.Frame(parent, bg=BG)

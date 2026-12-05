@@ -25,6 +25,17 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller --no-binary pyinstaller
 
+      # 태그(v1.2.3)의 버전을 앱과 exe 정보에 기록 → 자동 업데이트 비교에 사용
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $p = ($v.Split('.') + @('0','0','0'))[0..3] -join ', '
+          (Get-Content kodex_macro.py -Raw -Encoding utf8) -replace 'APP_VERSION = "[^"]*"', "APP_VERSION = `"$v`"" | Set-Content kodex_macro.py -Encoding utf8 -NoNewline
+          (Get-Content version_info.txt -Raw) -replace '1\.0\.0', $v -replace '\(1, 0, 0, 0\)', "($p)" | Set-Content version_info.txt -NoNewline
+          Select-String 'APP_VERSION =' kodex_macro.py
+
       - name: Build exe
         run: >
           pyinstaller --onefile --noconsole --uac-admin
