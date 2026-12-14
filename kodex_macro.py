@@ -110,7 +110,7 @@ def key_name(vk):
 # ---------------------------------------------------------------- 설정 저장
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
 DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
-            "game_only": True, "show_overlay": True}
+            "game_only": True, "show_overlay": True, "background": False}
 
 
 def load_config():
@@ -155,25 +155,84 @@ class RECT(ctypes.Structure):
     _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
 
 
-def foreground_game_window():
-    """앞에 떠 있는 창이 마영전 클라이언트면 hwnd, 아니면 None"""
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return None
+def process_name(hwnd):
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
     if not h:
-        return None
+        return ""
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = wt.DWORD(len(buf))
         if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return None
-        name = os.path.basename(buf.value).lower()
+            return ""
+        return os.path.basename(buf.value).lower()
     finally:
         kernel32.CloseHandle(h)
-    return hwnd if name in GAME_EXES else None
+
+
+def foreground_game_window():
+    """앞에 떠 있는 창이 마영전 클라이언트면 hwnd, 아니면 None"""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd and process_name(hwnd) in GAME_EXES:
+        return hwnd
+    return None
+
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindow.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+_game_cache = {"hwnd": None, "t": 0.0}
+
+
+def find_game_window():
+    """앞에 있든 뒤에 있든 마영전 메인 창 hwnd (1초 캐시)"""
+    now = time.monotonic()
+    h = _game_cache["hwnd"]
+    if h and now - _game_cache["t"] < 1.0 and user32.IsWindow(h):
+        return h
+    found = []
+
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0 \
+                and process_name(hwnd) in GAME_EXES:
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    _game_cache.update(hwnd=found[0] if found else None, t=now)
+    return _game_cache["hwnd"]
+
+
+# 백그라운드 모드: 스캔코드 → 가상키 (PostMessage 용)
+SC_TO_VK = {SC_LSHIFT: 0x10, SC_1: 0x31, SC_F1: 0x70}
+WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+
+
+def post_key(hwnd, sc, up=False):
+    """창에 직접 키 메시지 전송 (게임이 무시할 수 있음 — 실험 기능)"""
+    lparam = 1 | (sc << 16)
+    if up:
+        lparam |= 0xC0000000
+    user32.PostMessageW(hwnd, WM_KEYUP if up else WM_KEYDOWN, SC_TO_VK[sc], lparam)
+
+
+def pick_target(game_only, background):
+    """('fg', hwnd) 앞 창에 SendInput / ('bg', hwnd) 게임 창에 PostMessage / (None, None) 대기"""
+    fg = foreground_game_window()
+    if fg:
+        return "fg", fg
+    if background:
+        g = find_game_window()
+        if g:
+            return "bg", g
+    if not game_only:
+        return "fg", None
+    return None, None
 
 
 def window_rect(hwnd):
@@ -191,14 +250,22 @@ class Macro:
         self.key_gap = 0.01
         self.cycle_gap = 0.02
         self.game_only = True   # 마영전 창이 앞에 있을 때만 입력
+        self.background = False  # 실험: 마영전이 뒤에 있어도 게임 창에 직접 전송
         self.game_hwnd = None   # 현재 앞에 있는 마영전 창 (없으면 None)
+        self.mode = None        # 'fg' | 'bg' | None
         self.hotkey = VK_PAUSE  # 시작/정지 단축키 (가상키 코드, 마우스 버튼 포함)
         self.capturing = False  # 단축키 지정 중에는 토글하지 않음
         self._was_down = False
 
     def can_send(self):
-        self.game_hwnd = foreground_game_window()
-        return self.game_hwnd is not None or not self.game_only
+        self.mode, self.game_hwnd = pick_target(self.game_only, self.background)
+        return self.mode is not None
+
+    def _press(self, sc, up=False):
+        if self.mode == "bg":
+            post_key(self.game_hwnd, sc, up)
+        else:
+            send_scan(sc, up)
 
     def toggle(self):
         self.running = not self.running
@@ -217,13 +284,14 @@ class Macro:
                 time.sleep(0.05)  # 게임 창이 아니면 대기
             elif self.running:
                 for sc in SEQUENCE:
-                    send_scan(sc)
+                    mode = self.mode
+                    self._press(sc)
                     time.sleep(self.key_hold)
-                    send_scan(sc, up=True)
+                    self._press(sc, up=True)
                     time.sleep(self.key_gap)
                     self._check_hotkey()
-                    if not self.running or not self.can_send():
-                        break
+                    if not self.running or not self.can_send() or self.mode != mode:
+                        break  # 정지·창 전환 시 사이클 중단
                 time.sleep(self.cycle_gap)
             else:
                 time.sleep(0.01)
@@ -439,7 +507,9 @@ class App:
         opt.pack(fill="x", padx=12, pady=(4, 0))
         self.game_only = tk.BooleanVar(value=self.cfg["game_only"])
         self.show_overlay = tk.BooleanVar(value=self.cfg["show_overlay"])
-        for text, var in (("마영전 창에서만 입력", self.game_only), ("동작 중 오버레이 표시", self.show_overlay)):
+        self.background = tk.BooleanVar(value=self.cfg["background"])
+        for text, var in (("마영전 창에서만 입력", self.game_only), ("동작 중 오버레이 표시", self.show_overlay),
+                          ("백그라운드 모드 (실험)", self.background)):
             tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor="#2c241a",
                            activebackground=BG, activeforeground=FG, cursor="hand2",
                            font=("Malgun Gothic", 9)).pack(side="left", padx=(0, 10))
@@ -538,6 +608,7 @@ class App:
 
     def save(self):
         self.cfg.update(game_only=self.game_only.get(), show_overlay=self.show_overlay.get(),
+                        background=self.background.get(),
                         hotkey=self.macro.hotkey)
         save_config(self.cfg)
 
@@ -562,12 +633,14 @@ class App:
         """150ms 마다 상태 표시·오버레이 갱신"""
         m = self.macro
         m.game_only = self.game_only.get()
-        game = foreground_game_window()
-        sending = m.running and (game is not None or not m.game_only)
+        m.background = self.background.get()
+        mode, hwnd = pick_target(m.game_only, m.background)
 
         if not m.running:
             color, text = OFF, "정지"
-        elif sending:
+        elif mode == "bg":
+            color, text = ON, "동작 중 (백그라운드)"
+        elif mode == "fg":
             color, text = ON, "동작 중"
         else:
             color, text = WAIT, "대기 (마영전 창이 앞에 없음)"
@@ -575,8 +648,9 @@ class App:
         self.state_lbl.configure(text=text)
         self.btn.configure(text="■ 정지" if m.running else "▶ 시작")
 
-        if sending and self.show_overlay.get():
-            self.overlay.show(game)
+        # 오버레이는 게임이 앞에 보일 때만 (백그라운드일 땐 다른 앱 위에 뜨지 않게)
+        if m.running and mode == "fg" and self.show_overlay.get():
+            self.overlay.show(hwnd)
         else:
             self.overlay.hide()
         self.root.after(150, self._tick)
