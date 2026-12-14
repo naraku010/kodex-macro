@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Kodex Macro
-- Pause 키로 시작/정지 토글
+- 단축키(기본 Pause, 키보드·마우스 버튼 지정 가능)로 시작/정지 토글
 - 동작 중: Shift -> 1 -> F1 을 순서대로 빠르게 반복 입력 (스캔코드 SendInput)
 - 마영전 코덱스(heroes.ko-dex.com) 일러스트 3장을 랜덤으로 표시
 """
@@ -73,8 +73,65 @@ def send_scan(sc, up=False):
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
-def pause_down():
-    return bool(user32.GetAsyncKeyState(VK_PAUSE) & 0x8000)
+def key_down(vk):
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+# ---------------------------------------------------------------- 단축키 이름
+# 매크로가 직접 보내는 키(Shift, 1, F1)는 단축키로 쓰면 스스로 토글되므로 금지
+FORBIDDEN_VK = {0x01, 0x10, 0xA0, 0xA1, 0x31, 0x70}
+GENERIC_VK = {0x10, 0x11, 0x12}  # Shift/Ctrl/Alt 통합코드 → 좌/우 구분 코드를 사용
+KEY_NAMES = {
+    0x02: "마우스 오른쪽", 0x04: "마우스 휠 클릭", 0x05: "마우스 사이드 1 (뒤로)",
+    0x06: "마우스 사이드 2 (앞으로)", 0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter",
+    0x13: "Pause", 0x14: "Caps Lock", 0x15: "한/영", 0x19: "한자", 0x1B: "Esc", 0x20: "Space",
+    0x21: "Page Up", 0x22: "Page Down", 0x23: "End", 0x24: "Home", 0x25: "←", 0x26: "↑",
+    0x27: "→", 0x28: "↓", 0x2C: "Print Screen", 0x2D: "Insert", 0x2E: "Delete",
+    0x5B: "왼쪽 Win", 0x5C: "오른쪽 Win", 0x5D: "메뉴", 0x90: "Num Lock", 0x91: "Scroll Lock",
+    0xA0: "왼쪽 Shift", 0xA1: "오른쪽 Shift", 0xA2: "왼쪽 Ctrl", 0xA3: "오른쪽 Ctrl",
+    0xA4: "왼쪽 Alt", 0xA5: "오른쪽 Alt", 0xC0: "`", 0xBD: "-", 0xBB: "=", 0xDB: "[",
+    0xDD: "]", 0xDC: "\\", 0xBA: ";", 0xDE: "'", 0xBC: ",", 0xBE: ".", 0xBF: "/",
+    0x6A: "Num *", 0x6B: "Num +", 0x6D: "Num -", 0x6E: "Num .", 0x6F: "Num /",
+}
+
+
+def key_name(vk):
+    if vk in KEY_NAMES:
+        return KEY_NAMES[vk]
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"Num {vk - 0x60}"
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    return f"키 0x{vk:02X}"
+
+
+# ---------------------------------------------------------------- 설정 저장
+CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
+DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
+            "game_only": True, "show_overlay": True}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+    except Exception:
+        pass
+    if cfg["hotkey"] in FORBIDDEN_VK:
+        cfg["hotkey"] = VK_PAUSE
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- 게임 창 감지
@@ -135,6 +192,8 @@ class Macro:
         self.cycle_gap = 0.02
         self.game_only = True   # 마영전 창이 앞에 있을 때만 입력
         self.game_hwnd = None   # 현재 앞에 있는 마영전 창 (없으면 None)
+        self.hotkey = VK_PAUSE  # 시작/정지 단축키 (가상키 코드, 마우스 버튼 포함)
+        self.capturing = False  # 단축키 지정 중에는 토글하지 않음
         self._was_down = False
 
     def can_send(self):
@@ -146,13 +205,12 @@ class Macro:
         self.on_change(self.running)
 
     def _check_hotkey(self):
-        d = pause_down()
-        if d and not self._was_down:
+        d = key_down(self.hotkey)
+        if d and not self._was_down and not self.capturing:
             self.toggle()
         self._was_down = d
 
     def loop(self):
-        user32.GetAsyncKeyState(VK_PAUSE)
         while self.alive:
             self._check_hotkey()
             if self.running and not self.can_send():
@@ -316,7 +374,9 @@ class App:
         style.configure("Horizontal.TScale", background=ACCENT, troughcolor="#2c241a",
                         bordercolor=BG, lightcolor=ACCENT, darkcolor=ACCENT)
 
+        self.cfg = load_config()
         self.macro = Macro(lambda r: None)  # 화면 갱신은 _tick 에서 주기적으로
+        self.macro.hotkey = self.cfg["hotkey"]
         self.photos = []
         self.overlay = Overlay(root)
 
@@ -356,18 +416,29 @@ class App:
         self.dot.pack(side="left")
         self.state_lbl = tk.Label(st, text="정지", bg=BG, fg=FG, font=("Malgun Gothic", 12, "bold"))
         self.state_lbl.pack(side="left", padx=6)
-        self.btn = tk.Button(st, text="시작 (Pause)", command=self.macro.toggle, width=14,
+        self.btn = tk.Button(st, text="▶ 시작", command=self.macro.toggle, width=12,
                              bg="#2c241a", fg=FG, relief="flat", activebackground=ACCENT,
                              cursor="hand2", font=("Malgun Gothic", 10, "bold"))
         self.btn.pack(side="right")
 
-        tk.Label(root, text="Pause 키: 시작/정지   |   입력 순서: Shift → 1 → F1 반복",
-                 bg=BG, fg=OFF, font=("Malgun Gothic", 9)).pack(anchor="w", padx=16)
+        # 단축키
+        hk = tk.Frame(root, bg=BG)
+        hk.pack(fill="x", padx=16, pady=(2, 0))
+        tk.Label(hk, text="시작/정지 단축키", bg=BG, fg=FG, font=("Malgun Gothic", 10)).pack(side="left")
+        self.hk_lbl = tk.Label(hk, text=key_name(self.macro.hotkey), bg="#2c241a", fg=ACCENT,
+                               font=("Malgun Gothic", 10, "bold"), padx=10, pady=1)
+        self.hk_lbl.pack(side="left", padx=8)
+        self.hk_btn = tk.Button(hk, text="변경", command=self.start_capture, bg=BG, fg=FG,
+                                relief="groove", activebackground=ACCENT, cursor="hand2",
+                                font=("Malgun Gothic", 9), padx=8)
+        self.hk_btn.pack(side="left")
+        tk.Label(hk, text="입력: Shift → 1 → F1 반복", bg=BG, fg=OFF,
+                 font=("Malgun Gothic", 9)).pack(side="right")
 
         opt = tk.Frame(root, bg=BG)
         opt.pack(fill="x", padx=12, pady=(4, 0))
-        self.game_only = tk.BooleanVar(value=True)
-        self.show_overlay = tk.BooleanVar(value=True)
+        self.game_only = tk.BooleanVar(value=self.cfg["game_only"])
+        self.show_overlay = tk.BooleanVar(value=self.cfg["show_overlay"])
         for text, var in (("마영전 창에서만 입력", self.game_only), ("동작 중 오버레이 표시", self.show_overlay)):
             tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor="#2c241a",
                            activebackground=BG, activeforeground=FG, cursor="hand2",
@@ -376,9 +447,9 @@ class App:
         # 속도 설정
         sp = tk.Frame(root, bg=BG)
         sp.pack(fill="x", padx=16, pady=(8, 14))
-        self._slider(sp, "키 누름(ms)", "key_hold", 10, 0)
-        self._slider(sp, "키 간격(ms)", "key_gap", 10, 1)
-        self._slider(sp, "사이클 휴식(ms)", "cycle_gap", 20, 2)
+        self._slider(sp, "키 누름(ms)", "key_hold", 0)
+        self._slider(sp, "키 간격(ms)", "key_gap", 1)
+        self._slider(sp, "사이클 휴식(ms)", "cycle_gap", 2)
 
         self.ver_lbl = tk.Label(root, text=f"v{APP_VERSION}", bg=BG, fg=OFF,
                                 font=("Malgun Gothic", 8))
@@ -425,9 +496,56 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _slider(self, parent, label, attr, default, col):
+    # ---- 단축키 지정
+    def start_capture(self):
+        """다음에 눌리는 키보드 키/마우스 버튼을 단축키로 지정 (Esc: 취소)"""
+        if self.macro.capturing:
+            return
+        self.macro.capturing = True
+        self.hk_lbl.configure(text="키 또는 마우스 버튼을 누르세요… (Esc 취소)", fg=WAIT)
+        self.hk_btn.configure(state="disabled")
+        # 지금 눌려 있는 것(방금 누른 왼쪽 클릭 등)은 떼어질 때까지 무시
+        self._held = {vk for vk in range(1, 255) if key_down(vk)}
+        self.root.after(20, self._poll_capture)
+
+    def _poll_capture(self):
+        for vk in range(1, 255):
+            down = key_down(vk)
+            if vk in self._held:
+                if not down:
+                    self._held.discard(vk)
+                continue
+            if not down or vk in GENERIC_VK:
+                continue
+            if vk == 0x1B:  # Esc
+                return self._end_capture(None)
+            if vk in FORBIDDEN_VK:
+                self._held.add(vk)
+                self.hk_lbl.configure(text=f"{key_name(vk) if vk != 1 else '마우스 왼쪽'} 은(는) 쓸 수 없어요. 다른 키…")
+                continue
+            return self._end_capture(vk)
+        self.root.after(20, self._poll_capture)
+
+    def _end_capture(self, vk):
+        if vk is not None:
+            self.macro.hotkey = vk
+            self.macro._was_down = True  # 지금 누르고 있는 그 키로 바로 토글되지 않게
+            self.cfg["hotkey"] = vk
+            self.save()
+        self.hk_lbl.configure(text=key_name(self.macro.hotkey), fg=ACCENT)
+        self.hk_btn.configure(state="normal")
+        self.macro.capturing = False
+
+    def save(self):
+        self.cfg.update(game_only=self.game_only.get(), show_overlay=self.show_overlay.get(),
+                        hotkey=self.macro.hotkey)
+        save_config(self.cfg)
+
+    def _slider(self, parent, label, attr, col):
         f = tk.Frame(parent, bg=BG)
         f.grid(row=0, column=col, padx=6, sticky="w")
+        default = int(self.cfg[attr])
+        setattr(self.macro, attr, default / 1000)
         var = tk.IntVar(value=default)
         txt = tk.Label(f, text=f"{label}: {default}", bg=BG, fg=FG, font=("Malgun Gothic", 9))
         txt.pack(anchor="w")
@@ -436,6 +554,7 @@ class App:
             ms = int(float(v))
             txt.configure(text=f"{label}: {ms}")
             setattr(self.macro, attr, ms / 1000)
+            self.cfg[attr] = ms
 
         ttk.Scale(f, from_=1, to=200, variable=var, command=on, length=180).pack()
 
@@ -454,7 +573,7 @@ class App:
             color, text = WAIT, "대기 (마영전 창이 앞에 없음)"
         self.dot.configure(fg=color)
         self.state_lbl.configure(text=text)
-        self.btn.configure(text="정지 (Pause)" if m.running else "시작 (Pause)")
+        self.btn.configure(text="■ 정지" if m.running else "▶ 시작")
 
         if sending and self.show_overlay.get():
             self.overlay.show(game)
@@ -488,6 +607,7 @@ class App:
 
     def close(self):
         self.macro.alive = False
+        self.save()
         self.root.destroy()
 
 
