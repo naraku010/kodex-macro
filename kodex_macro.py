@@ -4,7 +4,7 @@ Kodex Macro
 - 단축키(기본 Pause, 키보드·마우스 버튼 지정 가능)로 시작/정지 토글
 - 동작 중: Shift -> 1 -> F1 을 순서대로 빠르게 반복 입력 (스캔코드 SendInput)
 - 마영전 코덱스(heroes.ko-dex.com) 일러스트 3장을 랜덤으로 표시
-- 캐릭터별로 좋아하는 인연 선물 목록을 게임 화면 위에 표시
+- 대화 중인 캐릭터가 좋아하는 인연 선물(또는 전체 목록)을 게임 화면 위에 표시
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -24,9 +24,10 @@ import urllib.request
 import webbrowser
 from tkinter import messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
 
 from gifts import BOND_GIFTS, GIFT_ICONS
+from talk import load_shapes, read_talk, search_region
 
 APP_NAME = "Kodex Macro"
 APP_VERSION = "1.0.0"
@@ -114,7 +115,7 @@ def key_name(vk):
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
 DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
             "game_only": True, "show_overlay": True, "background": False,
-            "show_gifts": True, "gifts_side": "right"}
+            "show_gifts": True, "gifts_mode": "talk"}  # gifts_mode: talk | left | right
 
 
 def load_config():
@@ -350,6 +351,41 @@ def load_gift_icons(size=20):
     return icons
 
 
+class TalkWatcher:
+    """게임이 앞에 있을 때 대화창을 살펴 지금 대화 중인 캐릭터를 알려준다"""
+
+    INTERVAL = 0.4
+    MISSES_TO_CLEAR = 2  # 글자가 잠깐 안 읽혀도 깜빡이지 않게
+
+    def __init__(self):
+        self.enabled = False
+        self.alive = True
+        self.talk = None  # (캐릭터, 이름 글자의 화면 x, y, 글자 높이)
+
+    def loop(self):
+        shapes = load_shapes()
+        misses = 0
+        while self.alive and shapes:
+            hwnd = foreground_game_window() if self.enabled else None
+            if not hwnd:
+                self.talk = None
+            else:
+                found = None
+                try:
+                    region = search_region(*window_rect(hwnd))
+                    found = read_talk(shapes, ImageGrab.grab(region, all_screens=True))
+                except Exception:
+                    pass  # 창을 옮기거나 닫는 순간의 캡처 실패
+                if found:
+                    misses = 0
+                    self.talk = found.hero, region[0] + found.x, region[1] + found.y, found.h
+                else:
+                    misses += 1
+                    if misses >= self.MISSES_TO_CLEAR:
+                        self.talk = None
+            time.sleep(self.INTERVAL)
+
+
 # ---------------------------------------------------------------- 자동 업데이트
 def parse_ver(v):
     nums = re.findall(r"\d+", v or "")
@@ -494,6 +530,36 @@ class GiftOverlay(Overlay):
         return x, max(top, (top + bottom - h) // 2)
 
 
+class TalkGiftOverlay(Overlay):
+    """대화 상대의 초상화 옆에 그 캐릭터가 좋아하는 선물 두 가지"""
+
+    GIFTS = {hero: gifts for hero, *gifts in BOND_GIFTS}
+
+    def build(self):
+        self.icons = load_gift_icons(40)
+        self.hero = None
+        self.at = (0, 0, 0)
+        tk.Label(self.win, text="좋아하는 선물", bg=OVERLAY_BG, fg=ACCENT,
+                 font=("Malgun Gothic", 10, "bold")).pack(anchor="w", padx=12, pady=(7, 2))
+        self.rows = [tk.Label(self.win, compound="left", bg=OVERLAY_BG, fg=FG, bd=0,
+                              font=("Malgun Gothic", 12, "bold")) for _ in range(2)]
+        for row in self.rows:
+            row.pack(anchor="w", padx=12, pady=(0, 6))
+
+    def set_talk(self, hero, x, y, h):
+        self.at = x, y, h
+        if hero != self.hero:
+            self.hero = hero
+            for row, gift in zip(self.rows, self.GIFTS[hero]):
+                row.configure(text=f"  {gift}", image=self.icons.get(gift, ""))
+            self.win.update_idletasks()
+
+    def position(self, left, top, right, bottom):
+        # 이름 글자 크기를 자로 삼아 초상화 오른쪽, 대화창 바로 위에 둔다
+        x, y, h = self.at
+        return x + 19 * h, y - 2 * h - self.win.winfo_reqheight()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -512,6 +578,8 @@ class App:
         self.photos = []
         self.overlay = StatusOverlay(root)
         self.gift_overlay = GiftOverlay(root)
+        self.talk_overlay = TalkGiftOverlay(root)
+        self.watcher = TalkWatcher()
 
         # 헤더
         head = tk.Frame(root, bg=BG)
@@ -582,13 +650,13 @@ class App:
         gf = tk.Frame(root, bg=BG)
         gf.pack(fill="x", padx=12, pady=(2, 0))
         self.show_gifts = tk.BooleanVar(value=self.cfg["show_gifts"])
-        self.gifts_side = tk.StringVar(value=self.cfg["gifts_side"])
+        self.gifts_mode = tk.StringVar(value=self.cfg["gifts_mode"])
         look = dict(bg=BG, fg=FG, selectcolor="#2c241a", activebackground=BG, activeforeground=FG,
                     cursor="hand2", font=("Malgun Gothic", 9))
-        tk.Checkbutton(gf, text="게임 화면에 인연 선물 목록 표시", variable=self.show_gifts,
+        tk.Checkbutton(gf, text="게임 화면에 인연 선물 표시", variable=self.show_gifts,
                        **look).pack(side="left", padx=(0, 10))
-        for text, value in (("왼쪽", "left"), ("오른쪽", "right")):
-            tk.Radiobutton(gf, text=text, value=value, variable=self.gifts_side, **look).pack(side="left")
+        for text, value in (("대화 상대만", "talk"), ("전체 목록 (왼쪽)", "left"), ("전체 목록 (오른쪽)", "right")):
+            tk.Radiobutton(gf, text=text, value=value, variable=self.gifts_mode, **look).pack(side="left")
 
         # 속도 설정
         sp = tk.Frame(root, bg=BG)
@@ -602,6 +670,7 @@ class App:
         self.ver_lbl.pack(anchor="e", padx=16, pady=(0, 8))
 
         threading.Thread(target=self.macro.loop, daemon=True).start()
+        threading.Thread(target=self.watcher.loop, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_art()
         self._tick()
@@ -685,7 +754,7 @@ class App:
     def save(self):
         self.cfg.update(game_only=self.game_only.get(), show_overlay=self.show_overlay.get(),
                         background=self.background.get(),
-                        show_gifts=self.show_gifts.get(), gifts_side=self.gifts_side.get(),
+                        show_gifts=self.show_gifts.get(), gifts_mode=self.gifts_mode.get(),
                         hotkey=self.macro.hotkey)
         save_config(self.cfg)
 
@@ -731,10 +800,18 @@ class App:
         else:
             self.overlay.hide()
 
-        # 선물 목록은 매크로 시작 여부와 상관없이 게임이 앞에 있으면 표시
-        game = foreground_game_window()
-        if game and self.show_gifts.get():
-            self.gift_overlay.side = self.gifts_side.get()
+        # 선물은 매크로 시작 여부와 상관없이 게임이 앞에 있으면 표시
+        game = foreground_game_window() if self.show_gifts.get() else None
+        gifts = self.gifts_mode.get()
+        self.watcher.enabled = bool(game) and gifts == "talk"
+        talk = self.watcher.talk
+        if self.watcher.enabled and talk:
+            self.talk_overlay.set_talk(*talk)
+            self.talk_overlay.show(game)
+        else:
+            self.talk_overlay.hide()
+        if game and gifts != "talk":
+            self.gift_overlay.side = gifts
             self.gift_overlay.show(game)
         else:
             self.gift_overlay.hide()
@@ -766,6 +843,7 @@ class App:
 
     def close(self):
         self.macro.alive = False
+        self.watcher.alive = False
         self.save()
         self.root.destroy()
 
