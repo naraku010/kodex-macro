@@ -4,6 +4,7 @@ Kodex Macro
 - 단축키(기본 Pause, 키보드·마우스 버튼 지정 가능)로 시작/정지 토글
 - 동작 중: Shift -> 1 -> F1 을 순서대로 빠르게 반복 입력 (스캔코드 SendInput)
 - 마영전 코덱스(heroes.ko-dex.com) 일러스트 3장을 랜덤으로 표시
+- F3: 장비 슬롯 설정 창에서 고른 던전의 공속 세팅에 맞게 눌러야 할 칸을 표시
 - 대화 중인 캐릭터가 좋아하는 인연 선물(또는 전체 목록)을 게임 화면 위에 표시
 """
 import ctypes
@@ -20,6 +21,8 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from tkinter import messagebox, ttk
@@ -27,6 +30,7 @@ from tkinter import messagebox, ttk
 from PIL import Image, ImageGrab, ImageTk
 
 from gifts import BOND_GIFTS, GIFT_ICONS
+from slots import cell_box, match_rows, read_slots
 from talk import load_shapes, read_talk, search_region
 
 APP_NAME = "Kodex Macro"
@@ -43,6 +47,7 @@ EXE_ASSET = "KodexMacro.exe"
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 VK_PAUSE = 0x13
+VK_F3 = 0x72
 SC_LSHIFT, SC_1, SC_F1 = 0x2A, 0x02, 0x3B
 SEQUENCE = [SC_LSHIFT, SC_1, SC_F1]
 
@@ -115,7 +120,8 @@ def key_name(vk):
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
 DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
             "game_only": True, "show_overlay": True, "background": False,
-            "show_gifts": True, "gifts_mode": "talk"}  # gifts_mode: talk | left | right
+            "show_gifts": True, "gifts_mode": "talk",
+            "slot_name": "", "slot_raid": ""}  # gifts_mode: talk | left | right
 
 
 def load_config():
@@ -386,6 +392,141 @@ class TalkWatcher:
             time.sleep(self.INTERVAL)
 
 
+# ---------------------------------------------------------------- 공속 세팅 도우미
+SLOT_API = CODEX_URL + "/api/speed-setting"
+
+
+def api_get(url, timeout=30):
+    """코덱스 API 응답. 실패하면 화면에 보여줄 문장을 담은 RuntimeError"""
+    try:
+        return json.loads(http_get(url, timeout))
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.loads(e.read())["error"]["message"]
+        except Exception:
+            message = "코덱스에서 정보를 받지 못했습니다."
+        if e.code == 400 and "parameter" in message:
+            message = "캐릭터를 찾지 못했습니다. 이름을 확인해 주세요."
+        raise RuntimeError(message)
+    except Exception:
+        raise RuntimeError("코덱스에 연결하지 못했습니다.")
+
+
+class SlotHelper:
+    """F3을 누르면 슬롯 설정 창을 찾아 눌러야 할 칸을 알려준다. 창을 옮기면 따라간다"""
+
+    INTERVAL = 0.25
+    PLAN_TTL = 60       # 장비를 바꿨을 수 있으니 F3을 누를 때 이보다 오래된 계산은 새로 받는다
+    LOST_SECONDS = 4    # 창이 이만큼 안 보이면 끈다
+    NOTICE_SECONDS = 4
+
+    def __init__(self):
+        self.alive = True
+        self.on = False
+        self.name = ""
+        self.raid = ""       # 전투 key
+        self.blocked = False  # F3을 시작/정지 단축키로 쓰는 중
+        self.view = None     # {"text", "ok", "boxes", "grid"} 화면에 그릴 것
+        self._plan = None    # (이름, 전투, 받은 시각, 내용)
+        self._hit = threading.Event()
+
+    def _notice(self, text):
+        self.view = {"text": text, "boxes": [], "grid": None, "until": time.monotonic() + self.NOTICE_SECONDS}
+
+    def watch_key(self):
+        """화면을 살피는 동안 짧게 누른 F3도 놓치지 않게 따로 본다"""
+        was_down = False
+        while self.alive:
+            down = key_down(VK_F3)
+            if down and not was_down and not self.blocked and foreground_game_window():
+                self._hit.set()
+            was_down = down
+            time.sleep(0.01)
+
+    def _load_plan(self):
+        name, raid = self.name, self.raid
+        plan = self._plan
+        if plan and plan[:2] == (name, raid) and time.monotonic() - plan[2] < self.PLAN_TTL:
+            return
+        self._notice("공속 세팅 계산 중…")
+        query = urllib.parse.urlencode({"character_name": name, "raid": raid})
+        self._plan = name, raid, time.monotonic(), api_get(f"{SLOT_API}?{query}")
+
+    def _start(self):
+        if not self.name or not self.raid:
+            self._notice("매크로 창에서 캐릭터 이름과 던전을 먼저 정해 주세요")
+            return
+        try:
+            self._load_plan()
+        except RuntimeError as e:
+            self._notice(str(e))
+            return
+        if self._plan[:2] != (self.name, self.raid):
+            return  # 계산하는 사이에 캐릭터나 던전을 바꿨다
+        self.on = True
+        self._seen = time.monotonic()
+
+    def _stop(self):
+        self.on = False
+        self.view = None
+
+    def _look(self, hwnd):
+        rect = window_rect(hwnd)
+        grid = read_slots(ImageGrab.grab(rect, all_screens=True))
+        now = time.monotonic()
+        if not grid:
+            if now - self._seen > self.LOST_SECONDS:
+                self.on = False
+                self._notice("착용 장비 슬롯 설정 창을 열고 F3을 눌러 주세요")
+            elif now - self._seen > 0.6:
+                self.view = None  # 창을 닫았거나 가려졌다
+            return
+        self._seen = now
+        plan = self._plan[3]
+        rows = match_rows(grid, plan["rows"])
+        if rows is None:
+            self.on = False
+            self._notice(f"화면의 장비가 {self._plan[0]}의 장비 정보와 다릅니다")
+            return
+        boxes = []
+        for i, (seen, row) in enumerate(zip(grid.picks, rows)):
+            for p, part in enumerate(row["parts"]):
+                if part and all(part["labels"]) and seen[p] != part["pick"]:
+                    x0, y0, x1, y1 = cell_box(grid, i, p, part["pick"])
+                    boxes.append((x0 + rect[0], y0 + rect[1], x1 + rect[0], y1 + rect[1]))
+        caps = plan["caps"]
+        text = (f"크리 {plan['critical']:.0f}/{caps['critical']} · 밸런스 {plan['balance']:.0f}/{caps['balance']}"
+                f" · 공속 {plan['attackSpeed']:.0f}")
+        text = (f"노란 칸 {len(boxes)}개를 누르세요" if boxes else "맞췄습니다. 저장을 누르세요") + f"   {text}"
+        self.view = {"text": text, "boxes": boxes,
+                     "grid": (grid.x + rect[0], grid.y + rect[1], grid.pitch, len(grid.picks))}
+
+    def loop(self):
+        threading.Thread(target=self.watch_key, daemon=True).start()
+        last = 0
+        while self.alive:
+            time.sleep(0.02)
+            game = foreground_game_window()
+            if self._hit.is_set():
+                self._hit.clear()
+                if self.on:
+                    self._stop()
+                else:
+                    self._start()
+            now = time.monotonic()
+            view = self.view
+            if view and view.get("until", now) < now:
+                self.view = None
+            if self.on and game and now - last >= self.INTERVAL:
+                try:
+                    self._look(game)
+                except OSError:
+                    pass  # 창을 옮기거나 닫는 순간의 캡처 실패
+                last = time.monotonic()
+            if not self.on and self.view and "until" not in self.view:
+                self.view = None  # 확인하는 사이에 꺼졌다
+
+
 # ---------------------------------------------------------------- 자동 업데이트
 def parse_ver(v):
     nums = re.findall(r"\d+", v or "")
@@ -555,9 +696,60 @@ class TalkGiftOverlay(Overlay):
             self.win.update_idletasks()
 
     def position(self, left, top, right, bottom):
-        # 이름 글자 크기를 자로 삼아 초상화 오른쪽, 대화창 바로 위에 둔다
+        # 이름 글자 크기를 자로 삼아 초상화 오른쪽, 대화창 바로 위에 둔다.
+        # 대화창 오른쪽에 대화 주제 창이 붙으므로 대화창 끝(이름에서 약 22.7글자)을 넘지 않는다
         x, y, h = self.at
-        return x + 19 * h, y - 2 * h - self.win.winfo_reqheight()
+        return x + int(22.2 * h) - self.win.winfo_reqwidth(), y - 2 * h - self.win.winfo_reqheight()
+
+
+class SlotOverlay(Overlay):
+    """슬롯 설정 창 위에 눌러야 할 칸의 노란 테두리와 안내 한 줄"""
+
+    CLEAR = "#010203"  # 이 색은 투명하게 비친다
+
+    def build(self):
+        self.win.attributes("-alpha", 1.0)
+        self.win.configure(bg=self.CLEAR)
+        self.win.attributes("-transparentcolor", self.CLEAR)
+        self.canvas = tk.Canvas(self.win, bg=self.CLEAR, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.drawn = None
+
+    def set_view(self, view):
+        self.view = view
+
+    def show(self, game_hwnd):
+        rect = window_rect(game_hwnd)
+        if self.drawn != (self.view, rect):
+            self.drawn = self.view, rect
+            self.draw(*rect)
+        super().show(game_hwnd)
+
+    def draw(self, left, top, right, bottom):
+        c = self.canvas
+        c.delete("all")
+        c.configure(width=right - left, height=bottom - top)
+        grid = self.view["grid"]
+        if grid:
+            x, y, pitch, rows = grid
+            size = max(12, round(pitch * 0.55))
+            cx = x - left + 8.9 * pitch
+            cy = y - top - 5.4 * pitch  # 창 바로 위
+            if cy < size:
+                cy = y - top + (rows + 3.6) * pitch  # 위에 자리가 없으면 창 아래
+        else:
+            size, cx, cy = 20, (right - left) / 2, (bottom - top) * 0.2
+            pitch = 36
+        for x0, y0, x1, y1 in self.view["boxes"]:
+            w = max(2, round(pitch / 12))
+            c.create_rectangle(x0 - left, y0 - top, x1 - left, y1 - top, outline="#ffd24a", width=w)
+        label = c.create_text(cx, cy, text=self.view["text"], fill="#ffe9a8",
+                              font=("Malgun Gothic", -size, "bold"))
+        x0, y0, x1, y1 = c.bbox(label)
+        c.tag_lower(c.create_rectangle(x0 - 12, y0 - 5, x1 + 12, y1 + 5, fill=OVERLAY_BG, outline=ACCENT), label)
+
+    def position(self, left, top, right, bottom):
+        return left, top
 
 
 class App:
@@ -580,6 +772,8 @@ class App:
         self.gift_overlay = GiftOverlay(root)
         self.talk_overlay = TalkGiftOverlay(root)
         self.watcher = TalkWatcher()
+        self.slot_overlay = SlotOverlay(root)
+        self.slots_helper = SlotHelper()
 
         # 헤더
         head = tk.Frame(root, bg=BG)
@@ -658,6 +852,30 @@ class App:
         for text, value in (("대화 상대만", "talk"), ("전체 목록 (왼쪽)", "left"), ("전체 목록 (오른쪽)", "right")):
             tk.Radiobutton(gf, text=text, value=value, variable=self.gifts_mode, **look).pack(side="left")
 
+        # 공속 세팅 도우미
+        sf = tk.Frame(root, bg=BG)
+        sf.pack(fill="x", padx=16, pady=(6, 0))
+        tk.Label(sf, text="공속 세팅 (F3)", bg=BG, fg=ACCENT, font=("Malgun Gothic", 9, "bold")).pack(side="left")
+        tk.Label(sf, text="캐릭터", bg=BG, fg=FG, font=("Malgun Gothic", 9)).pack(side="left", padx=(10, 4))
+        self.slot_name = tk.StringVar(value=self.cfg["slot_name"])
+        tk.Entry(sf, textvariable=self.slot_name, width=14, bg="#2c241a", fg=FG, insertbackground=FG,
+                 relief="flat", font=("Malgun Gothic", 9)).pack(side="left", ipady=2)
+        tk.Label(sf, text="던전", bg=BG, fg=FG, font=("Malgun Gothic", 9)).pack(side="left", padx=(10, 4))
+        style.configure("Raid.TCombobox", fieldbackground="#2c241a", background="#2c241a", foreground=FG,
+                        arrowcolor=ACCENT, bordercolor="#2c241a", lightcolor="#2c241a", darkcolor="#2c241a")
+        style.map("Raid.TCombobox", fieldbackground=[("readonly", "#2c241a")], foreground=[("readonly", FG)],
+                  selectbackground=[("readonly", "#2c241a")], selectforeground=[("readonly", FG)])
+        self.raids = []
+        self.raid_box = ttk.Combobox(sf, state="readonly", style="Raid.TCombobox", height=16,
+                                     font=("Malgun Gothic", 9))
+        self.raid_box.set("불러오는 중…")
+        self.raid_box.pack(side="left", fill="x", expand=True)
+        self.raid_box.bind("<<ComboboxSelected>>", self._on_raid)
+        self.raid_box.bind("<Button-1>", lambda e: None if self.raids else self.load_raids())
+        self.slot_raid = self.cfg["slot_raid"]
+        self.slot_hint = tk.Label(root, bg=BG, fg=OFF, font=("Malgun Gothic", 8), anchor="w")
+        self.slot_hint.pack(fill="x", padx=16)
+
         # 속도 설정
         sp = tk.Frame(root, bg=BG)
         sp.pack(fill="x", padx=16, pady=(8, 14))
@@ -671,8 +889,10 @@ class App:
 
         threading.Thread(target=self.macro.loop, daemon=True).start()
         threading.Thread(target=self.watcher.loop, daemon=True).start()
+        threading.Thread(target=self.slots_helper.loop, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_art()
+        root.after(100, self.load_raids)
         self._tick()
         if getattr(sys, "frozen", False):  # exe로 실행할 때만 자동 업데이트
             self.root.after(1500, self.check_update)
@@ -710,6 +930,35 @@ class App:
                     messagebox.showerror(APP_NAME, f"업데이트 실패: {e}")))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---- 공속 세팅 도우미
+    def load_raids(self):
+        def work():
+            try:
+                raids = api_get(SLOT_API)["raids"]
+            except Exception:
+                raids = []
+            self.root.after(0, self._show_raids, raids)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_raids(self, raids):
+        self.raids = raids
+        self.raid_box.configure(values=[f"{r['label']} (크리 {r['critical']} / 밸런스 {r['balance']})" for r in raids])
+        if not raids:
+            self.raid_box.set("불러오기 실패 (눌러서 다시)")
+            return
+        keys = [r["key"] for r in raids]
+        if self.slot_raid in keys:
+            self.raid_box.current(keys.index(self.slot_raid))
+        else:
+            self.slot_raid = ""
+            self.raid_box.set("던전을 고르세요")
+
+    def _on_raid(self, _):
+        self.slot_raid = self.raids[self.raid_box.current()]["key"]
+        self.raid_box.selection_clear()
+        self.save()
 
     # ---- 단축키 지정
     def start_capture(self):
@@ -755,6 +1004,7 @@ class App:
         self.cfg.update(game_only=self.game_only.get(), show_overlay=self.show_overlay.get(),
                         background=self.background.get(),
                         show_gifts=self.show_gifts.get(), gifts_mode=self.gifts_mode.get(),
+                        slot_name=self.slot_name.get().strip(), slot_raid=self.slot_raid,
                         hotkey=self.macro.hotkey)
         save_config(self.cfg)
 
@@ -815,6 +1065,23 @@ class App:
             self.gift_overlay.show(game)
         else:
             self.gift_overlay.hide()
+
+        # 공속 세팅: F3을 누른 동안만 슬롯 설정 창 위에 표시
+        helper = self.slots_helper
+        name = self.slot_name.get().strip()
+        if (name, self.slot_raid) != (helper.name, helper.raid):
+            helper.name, helper.raid = name, self.slot_raid
+            helper.on, helper.view = False, None
+        helper.blocked = m.hotkey == VK_F3 or m.capturing
+        self.slot_hint.configure(text=(
+            "F3이 시작/정지 단축키라 쓸 수 없습니다. 단축키를 바꿔 주세요" if m.hotkey == VK_F3 else
+            "게임에서 착용 장비 슬롯 설정 창을 열고 F3을 누르면 눌러야 할 칸을 표시합니다 (다시 누르면 끔)"))
+        view, game = helper.view, foreground_game_window()
+        if view and game:
+            self.slot_overlay.set_view(view)
+            self.slot_overlay.show(game)
+        else:
+            self.slot_overlay.hide()
         self.root.after(150, self._tick)
 
     def _render_state(self, running):
@@ -844,6 +1111,7 @@ class App:
     def close(self):
         self.macro.alive = False
         self.watcher.alive = False
+        self.slots_helper.alive = False
         self.save()
         self.root.destroy()
 
