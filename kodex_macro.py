@@ -4,6 +4,7 @@ Kodex Macro
 - 단축키(기본 Pause, 키보드·마우스 버튼 지정 가능)로 시작/정지 토글
 - 동작 중: Shift -> 1 -> F1 을 순서대로 빠르게 반복 입력 (스캔코드 SendInput)
 - 마영전 코덱스(heroes.ko-dex.com) 일러스트 3장을 랜덤으로 표시
+- 캐릭터별로 좋아하는 인연 선물 목록을 게임 화면 위에 표시
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -24,6 +25,8 @@ import webbrowser
 from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
+
+from gifts import BOND_GIFTS, GIFT_ICONS
 
 APP_NAME = "Kodex Macro"
 APP_VERSION = "1.0.0"
@@ -110,7 +113,8 @@ def key_name(vk):
 # ---------------------------------------------------------------- 설정 저장
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
 DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
-            "game_only": True, "show_overlay": True, "background": False}
+            "game_only": True, "show_overlay": True, "background": False,
+            "show_gifts": True, "gifts_side": "right"}
 
 
 def load_config():
@@ -328,6 +332,24 @@ def cover(img, w, h):
     return img.crop((left, top, left + w, top + h))
 
 
+# ---------------------------------------------------------------- 인연 선물
+def resource_path(*parts):
+    """소스 실행이든 onefile exe 든 함께 넣은 파일의 경로"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
+
+def load_gift_icons(size=20):
+    icons = {}
+    for gift, file in GIFT_ICONS.items():
+        try:
+            img = Image.open(resource_path("assets", "gifts", file)).convert("RGBA")
+            icons[gift] = ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
+        except Exception:
+            pass  # 아이콘이 없으면 이름만 보여준다
+    return icons
+
+
 # ---------------------------------------------------------------- 자동 업데이트
 def parse_ver(v):
     nums = re.findall(r"\d+", v or "")
@@ -392,18 +414,19 @@ WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
 WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x00000080, 0x08000000
 
 
+OVERLAY_BG = "#0e0b08"
+
+
 class Overlay:
-    """게임 화면 위에 작게 뜨는 '매크로 동작 중' 표시 (클릭 통과, 포커스 안 뺏음)"""
+    """게임 화면 위에 뜨는 창 (클릭 통과, 포커스 안 뺏음). 내용과 위치는 하위 클래스가 정한다"""
 
     def __init__(self, root):
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.85)
-        self.win.configure(bg="#0e0b08")
-        self.lbl = tk.Label(self.win, text="● 매크로 동작 중", bg="#0e0b08", fg=ON,
-                            font=("Malgun Gothic", 10, "bold"), padx=10, pady=3)
-        self.lbl.pack()
+        self.win.configure(bg=OVERLAY_BG)
+        self.build()
         self.win.withdraw()
         self.win.update_idletasks()
         hwnd = user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
@@ -412,13 +435,19 @@ class Overlay:
                               ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
         self.shown = False
 
+    def build(self):
+        raise NotImplementedError
+
+    def position(self, left, top, right, bottom):
+        raise NotImplementedError
+
     def show(self, game_hwnd):
-        if game_hwnd:  # 게임 창 위쪽 가운데
-            l, t, r, _ = window_rect(game_hwnd)
+        if game_hwnd:
+            rect = window_rect(game_hwnd)
         else:
-            l, t, r = 0, 0, self.win.winfo_screenwidth()
-        w = self.win.winfo_reqwidth()
-        self.win.geometry(f"+{(l + r - w) // 2}+{t + 40}")
+            rect = 0, 0, self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        x, y = self.position(*rect)
+        self.win.geometry(f"+{x}+{y}")
         if not self.shown:
             self.win.deiconify()
             self.win.attributes("-topmost", True)
@@ -428,6 +457,41 @@ class Overlay:
         if self.shown:
             self.win.withdraw()
             self.shown = False
+
+
+class StatusOverlay(Overlay):
+    """위쪽 가운데의 '매크로 동작 중' 표시"""
+
+    def build(self):
+        tk.Label(self.win, text="● 매크로 동작 중", bg=OVERLAY_BG, fg=ON,
+                 font=("Malgun Gothic", 10, "bold"), padx=10, pady=3).pack()
+
+    def position(self, left, top, right, bottom):
+        return (left + right - self.win.winfo_reqwidth()) // 2, top + 40
+
+
+class GiftOverlay(Overlay):
+    """왼쪽이나 오른쪽 가장자리의 캐릭터별 인연 선물 목록"""
+
+    side = "right"
+
+    def build(self):
+        self.icons = load_gift_icons()
+        tk.Label(self.win, text="캐릭터별 인연 선물", bg=OVERLAY_BG, fg=ACCENT,
+                 font=("Malgun Gothic", 9, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(5, 2))
+        for r, (hero, *gifts) in enumerate(BOND_GIFTS, start=1):
+            tk.Label(self.win, text=hero, bg=OVERLAY_BG, fg=ACCENT, bd=0, pady=0,
+                     font=("Malgun Gothic", 9, "bold")).grid(row=r, column=0, sticky="w", padx=(8, 6))
+            for c, gift in enumerate(gifts, start=1):
+                tk.Label(self.win, text=f" {gift}", image=self.icons.get(gift, ""), compound="left",
+                         bg=OVERLAY_BG, fg=FG, bd=0, pady=0,
+                         font=("Malgun Gothic", 9)).grid(row=r, column=c, sticky="w", padx=(0, 8))
+        self.win.grid_rowconfigure(len(BOND_GIFTS) + 1, minsize=5)
+
+    def position(self, left, top, right, bottom):
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        x = left + 12 if self.side == "left" else right - w - 12
+        return x, max(top, (top + bottom - h) // 2)
 
 
 class App:
@@ -446,7 +510,8 @@ class App:
         self.macro = Macro(lambda r: None)  # 화면 갱신은 _tick 에서 주기적으로
         self.macro.hotkey = self.cfg["hotkey"]
         self.photos = []
-        self.overlay = Overlay(root)
+        self.overlay = StatusOverlay(root)
+        self.gift_overlay = GiftOverlay(root)
 
         # 헤더
         head = tk.Frame(root, bg=BG)
@@ -513,6 +578,17 @@ class App:
             tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor="#2c241a",
                            activebackground=BG, activeforeground=FG, cursor="hand2",
                            font=("Malgun Gothic", 9)).pack(side="left", padx=(0, 10))
+
+        gf = tk.Frame(root, bg=BG)
+        gf.pack(fill="x", padx=12, pady=(2, 0))
+        self.show_gifts = tk.BooleanVar(value=self.cfg["show_gifts"])
+        self.gifts_side = tk.StringVar(value=self.cfg["gifts_side"])
+        look = dict(bg=BG, fg=FG, selectcolor="#2c241a", activebackground=BG, activeforeground=FG,
+                    cursor="hand2", font=("Malgun Gothic", 9))
+        tk.Checkbutton(gf, text="게임 화면에 인연 선물 목록 표시", variable=self.show_gifts,
+                       **look).pack(side="left", padx=(0, 10))
+        for text, value in (("왼쪽", "left"), ("오른쪽", "right")):
+            tk.Radiobutton(gf, text=text, value=value, variable=self.gifts_side, **look).pack(side="left")
 
         # 속도 설정
         sp = tk.Frame(root, bg=BG)
@@ -609,6 +685,7 @@ class App:
     def save(self):
         self.cfg.update(game_only=self.game_only.get(), show_overlay=self.show_overlay.get(),
                         background=self.background.get(),
+                        show_gifts=self.show_gifts.get(), gifts_side=self.gifts_side.get(),
                         hotkey=self.macro.hotkey)
         save_config(self.cfg)
 
@@ -653,6 +730,14 @@ class App:
             self.overlay.show(hwnd)
         else:
             self.overlay.hide()
+
+        # 선물 목록은 매크로 시작 여부와 상관없이 게임이 앞에 있으면 표시
+        game = foreground_game_window()
+        if game and self.show_gifts.get():
+            self.gift_overlay.side = self.gifts_side.get()
+            self.gift_overlay.show(game)
+        else:
+            self.gift_overlay.hide()
         self.root.after(150, self._tick)
 
     def _render_state(self, running):

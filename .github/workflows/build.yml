@@ -44,6 +44,7 @@ jobs:
         run: >
           pyinstaller --onefile --noconsole --uac-admin
           --name KodexMacro --version-file version_info.txt
+          --add-data "assets;assets"
           --noconfirm kodex_macro.py
 
       - name: SHA256

@@ -14,6 +14,7 @@
 - **백그라운드 모드 (실험)**: 켜면 알트탭으로 마영전이 뒤에 있어도 게임 창에 키 메시지를 직접 보냄. 게임이 이런 입력을 무시할 수 있고, 안티치트에 감지될 위험이 일반 입력보다 큼
 - **오버레이**: 동작 중일 때 게임 화면 위쪽에 작게 "● 매크로 동작 중" 표시 (클릭 통과, 창 모드/전체 창 모드에서 표시)
 - 코덱스 일러스트 3장을 랜덤으로 표시, 클릭하면 코덱스로 이동
+- **인게임 인연 선물 목록**: 프로그램을 켜 두면 마영전 화면 가장자리에 캐릭터 28명이 좋아하는 선물 두 가지씩 표시 (클릭 통과, 창 모드/전체 창 모드, 2026-07 기준). 끄거나 왼쪽·오른쪽을 고를 수 있음
 - **자동 업데이트**: 실행 시 GitHub 최신 릴리스를 확인하고, 새 버전이 있으면 묻고 내려받아 교체·재실행
   (내려받은 파일은 릴리스의 SHA256과 일치할 때만 적용)
 
@@ -45,7 +46,7 @@ python kodex_macro.py
 ```
 ```powershell
 pip install pyinstaller
-pyinstaller --onefile --noconsole --uac-admin --name KodexMacro --version-file version_info.txt kodex_macro.py
+pyinstaller --onefile --noconsole --uac-admin --name KodexMacro --version-file version_info.txt --add-data "assets;assets" kodex_macro.py
 ```
 
 ## 주의
