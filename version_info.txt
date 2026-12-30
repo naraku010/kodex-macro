@@ -4,11 +4,11 @@ VSVersionInfo(
   kids=[
     StringFileInfo([StringTable('041204B0', [
       StringStruct('CompanyName', 'Heroes Kodex'),
-      StringStruct('FileDescription', 'Kodex Macro - Mabinogi Heroes key helper'),
+      StringStruct('FileDescription', 'Kodex Helper - Mabinogi Heroes key helper'),
       StringStruct('FileVersion', '1.0.0'),
-      StringStruct('InternalName', 'KodexMacro'),
-      StringStruct('OriginalFilename', 'KodexMacro.exe'),
-      StringStruct('ProductName', 'Kodex Macro'),
+      StringStruct('InternalName', 'KodexHelper'),
+      StringStruct('OriginalFilename', 'KodexHelper.exe'),
+      StringStruct('ProductName', 'Kodex Helper'),
       StringStruct('ProductVersion', '1.0.0')])]),
     VarFileInfo([VarStruct('Translation', [0x0412, 1200])])
   ]

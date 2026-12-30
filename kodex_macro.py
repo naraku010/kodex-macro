@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Kodex Macro
+Kodex Helper (마영전 코덱스 헬퍼, 옛 이름 Kodex Macro)
 - 단축키(기본 Pause, 키보드·마우스 버튼 지정 가능)로 시작/정지 토글
 - 동작 중: Shift -> 1 -> F1 을 순서대로 빠르게 반복 입력 (스캔코드 SendInput)
 - 마영전 코덱스(heroes.ko-dex.com) 일러스트 3장을 랜덤으로 표시
@@ -33,7 +33,7 @@ from gifts import BOND_GIFTS, GIFT_ICONS
 from slots import cell_box, match_rows, read_slots
 from talk import load_shapes, read_talk, search_region
 
-APP_NAME = "Kodex Macro"
+APP_NAME = "코덱스 헬퍼"
 APP_VERSION = "1.0.0"
 CODEX_URL = "https://heroes.ko-dex.com"
 ART_PATTERN = re.compile(
@@ -41,7 +41,7 @@ ART_PATTERN = re.compile(
 )
 THUMB_W, THUMB_H = 200, 280
 GITHUB_REPO = "naraku010/kodex-macro"
-EXE_ASSET = "KodexMacro.exe"
+EXE_ASSET = "KodexHelper.exe"
 
 # ---------------------------------------------------------------- 키 입력
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -117,6 +117,7 @@ def key_name(vk):
 
 
 # ---------------------------------------------------------------- 설정 저장
+# 옛 이름(Kodex Macro) 때부터 쓰던 설정을 이어 쓰려고 폴더 이름은 그대로 둔다
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KodexMacro", "config.json")
 DEFAULTS = {"hotkey": VK_PAUSE, "key_hold": 10, "key_gap": 10, "cycle_gap": 20,
             "game_only": True, "show_overlay": True, "background": False,
@@ -310,7 +311,7 @@ class Macro:
 
 # ---------------------------------------------------------------- 코덱스 일러
 def http_get(url, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"KodexHelper/{APP_VERSION}"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -454,7 +455,7 @@ class SlotHelper:
 
     def _start(self):
         if not self.name or not self.raid:
-            self._notice("매크로 창에서 캐릭터 이름과 던전을 먼저 정해 주세요")
+            self._notice("헬퍼 창에서 캐릭터 이름과 던전을 먼저 정해 주세요")
             return
         try:
             self._load_plan()
@@ -637,10 +638,10 @@ class Overlay:
 
 
 class StatusOverlay(Overlay):
-    """위쪽 가운데의 '매크로 동작 중' 표시"""
+    """위쪽 가운데의 '헬퍼 동작 중' 표시"""
 
     def build(self):
-        tk.Label(self.win, text="● 매크로 동작 중", bg=OVERLAY_BG, fg=ON,
+        tk.Label(self.win, text="● 헬퍼 동작 중", bg=OVERLAY_BG, fg=ON,
                  font=("Malgun Gothic", 10, "bold"), padx=10, pady=3).pack()
 
     def position(self, left, top, right, bottom):
@@ -778,7 +779,7 @@ class App:
         # 헤더
         head = tk.Frame(root, bg=BG)
         head.pack(fill="x", padx=16, pady=(14, 6))
-        tk.Label(head, text="마영전 코덱스 매크로", bg=BG, fg=ACCENT,
+        tk.Label(head, text="마영전 코덱스 헬퍼", bg=BG, fg=ACCENT,
                  font=("Malgun Gothic", 15, "bold")).pack(side="left")
         tk.Button(head, text="코덱스 열기 ↗", command=lambda: webbrowser.open(CODEX_URL),
                   bg=ACCENT, fg=BG, relief="flat", font=("Malgun Gothic", 10, "bold"),
@@ -1050,7 +1051,7 @@ class App:
         else:
             self.overlay.hide()
 
-        # 선물은 매크로 시작 여부와 상관없이 게임이 앞에 있으면 표시
+        # 선물은 자동 입력 시작 여부와 상관없이 게임이 앞에 있으면 표시
         game = foreground_game_window() if self.show_gifts.get() else None
         gifts = self.gifts_mode.get()
         self.watcher.enabled = bool(game) and gifts == "talk"
